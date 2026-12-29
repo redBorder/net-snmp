@@ -9,6 +9,7 @@
  * This file implements a handler for snmptrapd which will cache incoming
  * traps and then write them to a Apache kafka queue, using Magnus Edenhill librdkafka.
  * If httpEndpoint is configured, traps are POSTed to that URL (http2k) instead.
+ * With 'httpVerify yes' its certificate must be valid for the CAs of the system.
  *
  */
 #include <net-snmp/net-snmp-config.h>
@@ -185,6 +186,7 @@ typedef struct netsnmp_kafka_globals_t {
     rd_kafka_topic_t *rkt;
 
     char        *http_endpoint; /* if set, POST traps here instead of kafka */
+    int          http_verify;   /* verify the certificate of http_endpoint */
     CURL        *curl;
 } netsnmp_kafka_globals;
 
@@ -197,6 +199,7 @@ static netsnmp_kafka_globals _kafka = {
     .rkt = NULL,
 
     .http_endpoint = NULL,
+    .http_verify = 0,
     .curl = NULL,
 };
 
@@ -220,6 +223,22 @@ static void
 _parse_http_endpoint(const char *token,char *cptr){
     _kafka.http_endpoint = strdup(cptr);
     snmp_log(LOG_DEBUG,"kafka:http: traps will be sent to %s\n",_kafka.http_endpoint);
+}
+
+static void
+_parse_http_verify(const char *token,char *cptr){
+    char value[8] = "";
+
+    sscanf(cptr,"%7s",value);
+    if(strcasecmp(value,"no")==0){
+        _kafka.http_verify = 0;
+        return;
+    }
+
+    /* A wrong value must not turn the verification off */
+    if(strcasecmp(value,"yes")!=0)
+        snmp_log(LOG_ERR,"kafka:http: bad httpVerify '%s', expected yes or no: using yes\n",cptr);
+    _kafka.http_verify = 1;
 }
 
 struct sensor_map_s {
@@ -275,6 +294,8 @@ snmptrapd_register_kafka_configs( void )
                             _parse_kafka_brokers, NULL, "string");
     register_config_handler("snmptrapd", "httpEndpoint",
                             _parse_http_endpoint, NULL, "url");
+    register_config_handler("snmptrapd", "httpVerify",
+                            _parse_http_verify, NULL, "yes|no");
     register_config_handler("snmptrapd", "sensor",
                             _parse_sensor, NULL, "name ip");
 }
@@ -433,8 +454,10 @@ netsnmp_http_init(void)
     curl_easy_setopt(_kafka.curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(_kafka.curl, CURLOPT_TIMEOUT, 5L);
 
-    curl_easy_setopt(_kafka.curl, CURLOPT_SSL_VERIFYPEER, 0L);
-    curl_easy_setopt(_kafka.curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    curl_easy_setopt(_kafka.curl, CURLOPT_SSL_VERIFYPEER, _kafka.http_verify ? 1L : 0L);
+    curl_easy_setopt(_kafka.curl, CURLOPT_SSL_VERIFYHOST, _kafka.http_verify ? 2L : 0L);
+    if(!_kafka.http_verify)
+        snmp_log(LOG_WARNING,"kafka:http: the certificate of %s will not be verified\n",_kafka.http_endpoint);
 
     return 0;
 }
